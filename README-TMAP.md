@@ -1,25 +1,29 @@
 # TMAP Splash Skip
 
-LSPosed module for TMAP package `com.skt.tmap.ku`.
+LSPosed module for `com.skt.tmap.ku`.
 
 ## Behavior
 
-The module changes only the splash-ad display duration:
-
-- Image splash: hooks `com.skt.tmap.advertise.SplashViewModel.c2(duration)` and changes the display duration passed from the Glide callback to `0 ms`.
-- Video splash: after `SplashViewModel.Z0()` starts the splash-video path, invokes the same `SplashViewModel.c()` completion method used by the normal player-ended callback.
-
-It does not delete TMAP preferences, ad payloads, image caches, or video caches. It does not modify TMAP's four startup initialization checks or main-activity navigation gate.
+- Hooks `TmapIntroActivity.W()`, the analyzed splash-ad presentation entry point.
+- Publishes `IntroAdShowStatus.Completed` through `SplashViewModel.g` before the ad presentation path runs.
+- Skips the ad presentation method only when the status update succeeds.
+- Hides the splash ad image, video, background image/video, and gradient views after the intro layout is inflated.
+- Leaves TMAP's normal startup initialization checklist and main-activity transition gate in place.
+- Does not delete ad data, preferences, or disk caches.
 
 ## Install
 
 1. Install the debug APK from the GitHub Actions artifact.
 2. Enable **TMAP Splash Skip** in LSPosed.
-3. Keep the module scope limited to **TMAP**.
+3. Keep module scope limited to **TMAP**.
 4. Force-stop TMAP and launch it again.
 
 ## Diagnostics
 
-Filter the LSPosed log for `[TmapSkip]`. The module logs whether the target ViewModel loaded, which hooks were installed, and when the image duration or video completion path was invoked.
+Filter LSPosed logs for `[TmapSkip]`. Confirm these messages:
+- `TmapIntroActivity.W() hook installed`
+- `IntroAdShowStatus -> Completed before ad render`
+- `W() skipped; splash ad presentation bypassed`
+- `ad surface hidden: splash_ad_image` (and the other matching view IDs)
 
-Compilation confirms the APK was generated; actual behavior still needs confirmation on the target TMAP version.
+Compilation is verified by GitHub Actions. Runtime behavior must be confirmed on the target TMAP build.
