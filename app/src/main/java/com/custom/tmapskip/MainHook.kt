@@ -11,89 +11,132 @@ class MainHook : IXposedHookLoadPackage {
     companion object {
         private const val TARGET_PACKAGE = "com.skt.tmap.ku"
         private const val TAG = "[TmapSkip]"
-        private const val LIVE_DATA_CLASS = "androidx.lifecycle.LiveData"
-        private const val MUTABLE_LIVE_DATA_CLASS = "androidx.lifecycle.MutableLiveData"
-        private const val SPLASH_STATUS_CLASS = "com.skt.tmap.advertise.IntroAdShowStatus"
+        private const val SPLASH_VIEW_MODEL_CLASS =
+            "com.skt.tmap.advertise.SplashViewModel"
     }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName != TARGET_PACKAGE) return
 
         XposedBridge.log("$TAG TMAP ${lpparam.packageName} 로드됨")
-        hookSplashAdStatus(lpparam.classLoader)
+
+        val splashViewModel = try {
+            XposedHelpers.findClass(SPLASH_VIEW_MODEL_CLASS, lpparam.classLoader)
+        } catch (t: Throwable) {
+            XposedBridge.log("$TAG SplashViewModel 로드 실패: ${t.stackTraceToString()}")
+            return
+        }
+
+        hookImageSplashDuration(splashViewModel)
+        hookVideoSplashCompletion(splashViewModel)
     }
 
     /**
-     * TMAP observes IntroAdShowStatus through MutableLiveData.
-     * postValue is declared on LiveData (the superclass), while setValue
-     * is declared on MutableLiveData. Hook each declaring class separately.
+     * Image splash:
+     * Glide's sa callback passes the server MS display duration to
+     * SplashViewModel.c2(duration). Force only that duration to 0 ms.
      */
-    private fun hookSplashAdStatus(classLoader: ClassLoader) {
-        val statusClass = try {
-            XposedHelpers.findClass(SPLASH_STATUS_CLASS, classLoader)
-        } catch (t: Throwable) {
-            XposedBridge.log("$TAG 상태 enum 로드 실패: ${t.stackTraceToString()}")
+    private fun hookImageSplashDuration(viewModelClass: Class<*>) {
+        val methods = viewModelClass.declaredMethods.filter { method ->
+            method.name == "c2" &&
+                method.parameterTypes.size == 1 &&
+                isDurationType(method.parameterTypes[0])
+        }
+
+        if (methods.isEmpty()) {
+            XposedBridge.log("$TAG SplashViewModel.c2(duration) 메서드를 찾지 못했습니다.")
             return
         }
 
-        val completedStatus = statusClass.enumConstants
-            ?.firstOrNull { (it as? Enum<*>)?.name == "Completed" }
-
-        if (completedStatus == null) {
-            XposedBridge.log("$TAG IntroAdShowStatus.Completed를 찾지 못했습니다.")
-            return
-        }
-
-        val statusHook = object : XC_MethodHook() {
-            override fun beforeHookedMethod(param: MethodHookParam) {
-                val value = param.args.firstOrNull() ?: return
-                val enumValue = value as? Enum<*> ?: return
-
-                if (value.javaClass.name == SPLASH_STATUS_CLASS &&
-                    enumValue.name == "Showing"
-                ) {
-                    param.args[0] = completedStatus
-                    XposedBridge.log(
-                        "$TAG IntroAdShowStatus.Showing -> Completed " +
-                            "(${param.method.declaringClass.name}#${param.method.name})"
-                    )
-                }
+        methods.forEach { method ->
+            try {
+                method.isAccessible = true
+                XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val type = method.parameterTypes[0]
+                        param.args[0] = zeroDuration(type)
+                        XposedBridge.log(
+                            "$TAG 이미지 스플래시 표시 시간 0ms 적용: ${method.name}(${type.simpleName})"
+                        )
+                    }
+                })
+                XposedBridge.log("$TAG 이미지 스플래시 duration 후킹 설치: $method")
+            } catch (t: Throwable) {
+                XposedBridge.log(
+                    "$TAG 이미지 스플래시 duration 후킹 실패: ${t.stackTraceToString()}"
+                )
             }
         }
+    }
 
-        var hooksInstalled = 0
-
-        // LiveData owns postValue(T); hooking MutableLiveData here misses the
-        // inherited declaration on AndroidX versions where it is not overridden.
-        try {
-            XposedHelpers.findAndHookMethod(
-                LIVE_DATA_CLASS,
-                classLoader,
-                "postValue",
-                Any::class.java,
-                statusHook
-            )
-            hooksInstalled++
-            XposedBridge.log("$TAG LiveData.postValue 후킹 설치 완료")
-        } catch (t: Throwable) {
-            XposedBridge.log("$TAG LiveData.postValue 후킹 실패: ${t.stackTraceToString()}")
+    /**
+     * Video splash:
+     * SplashViewModel.Z0() is called when splash video playback starts.
+     * The normal Player.STATE_ENDED callback calls SplashViewModel.c().
+     * Invoke that same completion path immediately instead of waiting for
+     * the video duration. App initialization and the main-screen gate remain
+     * owned by TMAP.
+     */
+    private fun hookVideoSplashCompletion(viewModelClass: Class<*>) {
+        val startMethods = viewModelClass.declaredMethods.filter {
+            it.name == "Z0" && it.parameterTypes.isEmpty()
+        }
+        val completionMethod = viewModelClass.declaredMethods.firstOrNull {
+            it.name == "c" && it.parameterTypes.isEmpty()
         }
 
-        // MutableLiveData declares setValue(T).
-        try {
-            XposedHelpers.findAndHookMethod(
-                MUTABLE_LIVE_DATA_CLASS,
-                classLoader,
-                "setValue",
-                Any::class.java,
-                statusHook
-            )
-            hooksInstalled++
-            XposedBridge.log("$TAG MutableLiveData.setValue 후킹 설치 완료")
-        } catch (t: Throwable) {
-            XposedBridge.log("$TAG MutableLiveData.setValue 후킹 실패: ${t.stackTraceToString()}")
+        if (startMethods.isEmpty()) {
+            XposedBridge.log("$TAG 동영상 스플래시 시작 메서드 Z0()를 찾지 못했습니다.")
+            return
+        }
+        if (completionMethod == null) {
+            XposedBridge.log("$TAG 동영상 스플래시 완료 메서드 c()를 찾지 못했습니다.")
+            return
         }
 
-        XposedBridge.log("$TAG 상태 후킹 설치 결과: $hooksInstalled/2")
+        try {
+            completionMethod.isAccessible = true
+        } catch (_: Throwable) {
+        }
+
+        startMethods.forEach { startMethod ->
+            try {
+                XposedBridge.hookMethod(startMethod, object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        try {
+                            completionMethod.invoke(param.thisObject)
+                            XposedBridge.log("$TAG 동영상 스플래시 즉시 완료: Z0() -> c()")
+                        } catch (t: Throwable) {
+                            XposedBridge.log(
+                                "$TAG 동영상 스플래시 즉시 완료 실패: ${t.stackTraceToString()}"
+                            )
+                        }
+                    }
+                })
+                XposedBridge.log("$TAG 동영상 스플래시 시작 후킹 설치: $startMethod")
+            } catch (t: Throwable) {
+                XposedBridge.log(
+                    "$TAG 동영상 스플래시 시작 후킹 실패: ${t.stackTraceToString()}"
+                )
+            }
+        }
+    }
+
+    private fun isDurationType(type: Class<*>): Boolean {
+        return type == java.lang.Long.TYPE ||
+            type == java.lang.Long::class.java ||
+            type == java.lang.Integer.TYPE ||
+            type == java.lang.Integer::class.java
+    }
+
+    private fun zeroDuration(type: Class<*>): Any {
+        return if (
+            type == java.lang.Long.TYPE ||
+            type == java.lang.Long::class.java
+        ) {
+            0L
+        } else {
+            0
+        }
     }
 }
