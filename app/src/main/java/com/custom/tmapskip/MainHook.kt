@@ -1,10 +1,5 @@
 package com.custom.tmapskip
 
-import android.app.Activity
-import android.os.Bundle
-import android.os.CountDownTimer
-import android.os.Handler
-import android.view.View
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
@@ -16,132 +11,67 @@ class MainHook : IXposedHookLoadPackage {
     companion object {
         private const val TARGET_PACKAGE = "com.skt.tmap.ku"
         private const val TAG = "[TmapSkip]"
-
-        @Volatile
-        private var isIntroPhase = true
+        private const val LIVE_DATA_CLASS = "androidx.lifecycle.MutableLiveData"
+        private const val SPLASH_STATUS_CLASS = "com.skt.tmap.advertise.IntroAdShowStatus"
     }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName != TARGET_PACKAGE) return
 
-        XposedBridge.log("$TAG 모듈 로드됨: ${lpparam.packageName}")
-        hookActivityLifecycle()
-        hookHandlerTimers()
-        hookViewTimers()
-        hookCountDownTimers()
+        XposedBridge.log("$TAG TMAP ${lpparam.packageName} 로드됨")
+        hookSplashAdStatus(lpparam.classLoader)
     }
 
-    private fun hookActivityLifecycle() {
-        val lifecycleHook = object : XC_MethodHook() {
-            override fun beforeHookedMethod(param: MethodHookParam) {
-                val activityName = param.thisObject.javaClass.name
-                XposedBridge.log("$TAG Activity 진입: $activityName")
+    /**
+     * TMAP의 SplashViewModel은 IntroAdShowStatus로 스플래시 광고 상태를 관리합니다.
+     * Showing을 Completed로 바꾸면 TmapIntroActivity의 상태 관찰자가
+     * 광고 표시 단계를 끝내고 기존 초기화/메인 진입 흐름을 이어갑니다.
+     *
+     * 타이머·영상 재생·이미지 로딩을 무작정 단축하지 않고,
+     * 광고 상태 전이만 대상으로 합니다.
+     */
+    private fun hookSplashAdStatus(classLoader: ClassLoader) {
+        try {
+            val statusClass = XposedHelpers.findClass(SPLASH_STATUS_CLASS, classLoader)
+            val completedStatus = statusClass.enumConstants
+                ?.firstOrNull { (it as? Enum<*>)?.name == "Completed" }
+                ?: throw IllegalStateException("IntroAdShowStatus.Completed를 찾지 못했습니다.")
 
-                val lower = activityName.lowercase()
-                isIntroPhase = when {
-                    lower.contains("intro") ||
-                    lower.contains("splash") ||
-                    lower.contains("loading") ||
-                    lower.contains("ad") -> true
-                    lower.contains("main") ||
-                    lower.contains("navi") -> false
-                    else -> isIntroPhase
-                }
-                XposedBridge.log("$TAG isIntroPhase = $isIntroPhase")
-            }
-        }
-
-        XposedHelpers.findAndHookMethod(
-            Activity::class.java, "onCreate", Bundle::class.java, lifecycleHook
-        )
-        XposedHelpers.findAndHookMethod(
-            Activity::class.java, "onResume", lifecycleHook
-        )
-    }
-
-    private fun hookHandlerTimers() {
-        val hook = object : XC_MethodHook() {
-            override fun beforeHookedMethod(param: MethodHookParam) {
-                if (!isIntroPhase) return
-
-                val runnable = param.args[0] ?: return
-                val delayIndex = param.args.size - 1
-                val delay = param.args[delayIndex] as? Long ?: return
-
-                if (delay in 500L..15000L && isTmapCaller(runnable)) {
-                    XposedBridge.log(
-                        "$TAG Handler 단축: ${runnable.javaClass.name} (${delay}ms -> 10ms)"
-                    )
-                    param.args[delayIndex] = 10L
-                }
-            }
-        }
-
-        XposedHelpers.findAndHookMethod(
-            Handler::class.java, "postDelayed",
-            Runnable::class.java, Long::class.javaPrimitiveType, hook
-        )
-        XposedHelpers.findAndHookMethod(
-            Handler::class.java, "postDelayed",
-            Runnable::class.java, Any::class.java, Long::class.javaPrimitiveType, hook
-        )
-    }
-
-    private fun hookViewTimers() {
-        XposedHelpers.findAndHookMethod(
-            View::class.java, "postDelayed",
-            Runnable::class.java, Long::class.javaPrimitiveType,
-            object : XC_MethodHook() {
+            val statusHook = object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
-                    if (!isIntroPhase) return
+                    val value = param.args.firstOrNull() ?: return
+                    val enumValue = value as? Enum<*> ?: return
 
-                    val runnable = param.args[0] ?: return
-                    val delay = param.args[1] as? Long ?: return
-
-                    if (delay in 500L..15000L && isTmapCaller(runnable)) {
+                    if (value.javaClass.name == SPLASH_STATUS_CLASS &&
+                        enumValue.name == "Showing"
+                    ) {
+                        param.args[0] = completedStatus
                         XposedBridge.log(
-                            "$TAG View 단축: ${runnable.javaClass.name} (${delay}ms -> 10ms)"
+                            "$TAG IntroAdShowStatus.Showing -> Completed " +
+                                "(${param.method.name})"
                         )
-                        param.args[1] = 10L
                     }
                 }
             }
-        )
-    }
 
-    private fun hookCountDownTimers() {
-        XposedHelpers.findAndHookConstructor(
-            CountDownTimer::class.java,
-            Long::class.javaPrimitiveType,
-            Long::class.javaPrimitiveType,
-            object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    if (!isIntroPhase) return
+            XposedHelpers.findAndHookMethod(
+                LIVE_DATA_CLASS,
+                classLoader,
+                "postValue",
+                Any::class.java,
+                statusHook
+            )
+            XposedHelpers.findAndHookMethod(
+                LIVE_DATA_CLASS,
+                classLoader,
+                "setValue",
+                Any::class.java,
+                statusHook
+            )
 
-                    val totalMillis = param.args[0] as? Long ?: return
-                    if (totalMillis in 1000L..15000L) {
-                        XposedBridge.log(
-                            "$TAG CountDownTimer 단축: ${param.thisObject.javaClass.name} " +
-                                "(${totalMillis}ms -> 50ms)"
-                        )
-                        param.args[0] = 50L
-                        param.args[1] = 50L
-                    }
-                }
-            }
-        )
-    }
-
-    private fun isTmapCaller(runnable: Any): Boolean {
-        val name = runnable.javaClass.name
-        if (name.startsWith("com.skt.tmap") ||
-            name.contains("ad", ignoreCase = true)
-        ) {
-            return true
-        }
-
-        return Thread.currentThread().stackTrace.any {
-            it.className.startsWith("com.skt.tmap")
+            XposedBridge.log("$TAG SplashViewModel 상태 후킹 설치 완료")
+        } catch (t: Throwable) {
+            XposedBridge.log("$TAG 스플래시 상태 후킹 설치 실패: ${t.stackTraceToString()}")
         }
     }
 }
